@@ -1,0 +1,112 @@
+name: Render
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "stills first; preview or full only after you approve the stills"
+        type: choice
+        options: [stills, preview, full]
+        default: stills
+env:
+  VOICE_URL: https://github.com/rhasspy/piper/releases/download/v0.0.2/voice-en-us-libritts-high.tar.gz
+  CHUNKS: 10
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Unpack the kit if it was uploaded as a zip
+        run: |
+          shopt -s nullglob
+          for z in *.zip *.skill; do unzip -oq "$z" -d _unpacked; done
+          P=$(find . -name story.json -path '*/src/story.json' -not -path '*/node_modules/*' | head -1)
+          test -n "$P" || { echo "No src/story.json found: upload the kit zip or its folders"; exit 1; }
+          rm -rf /tmp/project && cp -r "$(dirname "$(dirname "$P")")" /tmp/project
+      - name: Voice
+        run: |
+          shopt -s nullglob nocaseglob
+          # a recording uploaded next to the kit zip (or in a voice_input folder) goes into the project
+          mkdir -p /tmp/project/voice_input
+          new=(./*.{mp4,m4a,mp3,wav,aac,ogg,mov,webm} voice_input/*.{mp4,m4a,mp3,wav,aac,ogg,mov,webm})
+          if [ ${#new[@]} -gt 0 ]; then  # an uploaded recording replaces the one inside the kit
+            find /tmp/project/voice_input -type f ! -name README.txt -delete
+            cp "${new[@]}" /tmp/project/voice_input/
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          cd /tmp/project
+          if ! ls voice_input | grep -qiE '\.(mp4|m4a|mp3|wav|aac|ogg|mov|webm)$'; then
+            echo "::warning::No recording found - using the computer voice"
+            pip install -q piper-tts==1.9.2
+            mkdir -p voice && curl -fsSL "$VOICE_URL" | tar -xz -C voice
+          fi
+          python3 tools/voice.py
+          rm -rf voice
+      - name: Check the story with numbers
+        working-directory: /tmp/project
+        run: npm install --no-audit --no-fund --loglevel=error && npm run check
+      - name: Plan the render
+        id: plan
+        working-directory: /tmp/project
+        run: node tools/plan.mjs "$CHUNKS" >> "$GITHUB_OUTPUT"
+      - run: cd /tmp/project && tar --exclude=node_modules -czf /tmp/project.tgz .
+      - uses: actions/upload-artifact@v4
+        with: { name: project, path: /tmp/project.tgz }
+  stills:
+    needs: prepare
+    if: inputs.mode == 'stills'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: project }
+      - run: |
+          tar -xzf project.tgz && npm install --no-audit --no-fund --loglevel=error
+          npx remotion browser ensure
+          node tools/stills.mjs
+          pip install -q pillow && python tools/sheet.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stills
+          path: |
+            out/storyboard.png
+            out/stills/*.png
+  render:
+    needs: prepare
+    if: inputs.mode != 'stills'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: project }
+      - run: |
+          tar -xzf project.tgz && npm install --no-audit --no-fund --loglevel=error
+          npx remotion browser ensure
+          npx remotion render src/index.js ${{ inputs.mode == 'full' && 'Video' || 'Preview' }} part.mp4 --frames=${{ matrix.frames }} --muted --gl=swangle --timeout=300000 --crf=18
+      - uses: actions/upload-artifact@v4
+        with: { name: "part-${{ matrix.n }}", path: part.mp4 }
+  join:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: parts }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          tar -xzf parts/project/project.tgz ./public/voice.wav
+          for f in $(ls -d parts/part-* | sort); do echo "file '$f/part.mp4'"; done > list.txt
+          ffmpeg -v error -f concat -safe 0 -i list.txt -i public/voice.wav -c:v copy -c:a aac -b:a 192k -shortest video.mp4
+          tar -xzf parts/project/project.tgz ./tools/motion.py
+          python3 tools/motion.py video.mp4 || echo "::warning::Some part of the video looks still - see the log"
+      - uses: actions/upload-artifact@v4
+        with: { name: video, path: video.mp4 }
